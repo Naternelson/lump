@@ -1,0 +1,266 @@
+#!/usr/bin/env node
+/**
+ * Lump: Collate filenames + contents into a single README-like file.
+ *
+ * Default behavior:
+ * - Target dir: positional arg or --dir (defaults to ".")
+ * - Output file: <TARGET_DIR>/LUMP_<basename(TARGET_DIR)>.MD (uppercase)
+ * - TOC: filename links to in-page anchor; "(go to file)" links to real file
+ * - Subdirectories listed (not expanded) unless --recursive/-r is passed
+ *
+ * Flags:
+ *   -h, --help        Show usage
+ *   -v, --version     Print version (from package.json if available)
+ *   -d, --dir <dir>   Target directory (can also be a positional arg)
+ *   -o, --output <f>  Custom output filename (uppercased; relative paths resolve in target dir)
+ *   -r, --recursive   Include files from subdirectories
+ */
+
+const fs = require("fs/promises");
+const path = require("path");
+
+// Early flag handling (help/version) before any heavy lifting
+if (hasFlag(["-h", "--help"])) {
+    printHelp();
+    process.exit(0);
+}
+if (hasFlag(["-v", "--version"])) {
+    console.log(getVersion());
+    process.exit(0);
+}
+
+const args = parseArgs(process.argv.slice(2));
+const ROOT = path.resolve(args.dir || ".");
+const BASENAME = path.basename(path.resolve(ROOT)) || "ROOT";
+const OUTFILE = resolveOutfile(args.output, ROOT, `LUMP_${BASENAME}.md`);
+const RECURSIVE = !!args.recursive;
+
+const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build"]);
+const SKIP_FILES = new Set([path.basename(OUTFILE)]); // don't ingest our own output
+
+(async () => {
+    try {
+        const sections = [];
+        const toc = [];
+
+        sections.push(
+            `# Collated Files for \`${
+                path.relative(process.cwd(), ROOT) || "."
+            }\``,
+            `\n_Generated: ${new Date().toISOString()}_\n`
+        );
+
+        const { files, subdirs } = await listDir(ROOT);
+
+        // Build file list (root + optional recursive)
+        const allFiles = new Set(files);
+        if (RECURSIVE) {
+            for (const d of subdirs) await collectFilesRecursive(d, allFiles);
+        }
+
+        const sorted = [...allFiles].sort((a, b) => a.localeCompare(b));
+
+        // Table of Contents (filename -> in-page, with small link to real file)
+        sections.push("## Table of Contents\n");
+        for (const filePath of sorted) {
+            const rel = path.relative(ROOT, filePath);
+            if (SKIP_FILES.has(path.basename(filePath))) continue;
+            const id = makeAnchorId(rel);
+            const relLink = "./" + normalizeForLink(rel);
+            sections.push(
+                `- [\`${rel}\`](#${id}) <sub>([go to file](${relLink}))</sub>`
+            );
+        }
+        if (sorted.length === 0) sections.push("_(no files)_");
+        sections.push("");
+
+        if (!RECURSIVE && subdirs.length) {
+            sections.push("### Subdirectories (not expanded)");
+            for (const d of subdirs)
+                sections.push(`- \`${path.relative(ROOT, d)}\``);
+            sections.push("");
+        }
+
+        // Per-file sections
+        for (const filePath of sorted) {
+            const rel = path.relative(ROOT, filePath);
+            if (SKIP_FILES.has(path.basename(filePath))) continue;
+
+            const stat = await fs.stat(filePath).catch(() => null);
+            if (!stat || !stat.isFile()) continue;
+
+            const content = await fs
+                .readFile(filePath, "utf8")
+                .catch(() => null);
+            if (content == null) continue;
+
+            const id = makeAnchorId(rel);
+            const fence = codeFenceForExt(path.extname(rel));
+
+            sections.push(`---\n<a id="${id}"></a>\n\n## \`${rel}\``);
+            sections.push("```" + fence);
+            sections.push(content.replace(/\r\n/g, "\n"));
+            sections.push("```", "");
+        }
+
+        const output = sections.join("\n");
+        await fs.mkdir(path.dirname(OUTFILE), { recursive: true });
+        await fs.writeFile(OUTFILE, output, "utf8");
+
+        console.log(`Wrote ${sorted.length} file(s) to ${OUTFILE}`);
+        if (!RECURSIVE) {
+            console.log(
+                `(Subdirectories were listed, not expanded. Use --recursive to include them.)`
+            );
+        }
+    } catch (err) {
+        console.error("Error:", err?.message || err);
+        process.exit(1);
+    }
+})();
+
+/** ---------- Helpers ---------- **/
+
+function hasFlag(names) {
+    return names.some((n) => process.argv.includes(n));
+}
+
+function printHelp() {
+    const v = getVersion();
+    const bin = path.basename(process.argv[1]) || "lump";
+    console.log(
+        [
+            `lump v${v}`,
+            "",
+            "Usage:",
+            `  ${bin} [TARGET_DIR] [options]`,
+            "",
+            "Options:",
+            "  -h, --help           Show this help",
+            "  -v, --version        Print version",
+            "  -d, --dir <dir>      Target directory (can also be positional)",
+            "  -o, --output <file>  Output filename (uppercased).",
+            "                       Relative paths are resolved inside the target dir.",
+            "  -r, --recursive      Include files from subdirectories",
+            "",
+            "Examples:",
+            `  ${bin}                 # -> ./LUMP_<CWD_NAME>.MD`,
+            `  ${bin} ./src           # -> ./src/LUMP_SRC.MD`,
+            `  ${bin} ./src -r        # include subdirectories`,
+            `  ${bin} ./src -o notes.md  # -> ./src/NOTES.MD`,
+            "",
+        ].join("\n")
+    );
+}
+
+function getVersion() {
+    // Try to read version from a nearby package.json (common layouts)
+    const candidates = [
+        path.join(__dirname || ".", "package.json"),
+        path.join(__dirname || ".", "..", "package.json"),
+        path.join(process.cwd(), "package.json"),
+    ];
+    for (const p of candidates) {
+        try {
+            const pkg = require(p);
+            if (pkg && typeof pkg.version === "string") return pkg.version;
+        } catch {}
+    }
+    return "0.0.0";
+}
+
+function parseArgs(argv) {
+    const out = {};
+    // positional dir if present and not a flag
+    if (argv[0] && !argv[0].startsWith("-")) {
+        out.dir = argv[0];
+        argv = argv.slice(1);
+    }
+    for (let i = 0; i < argv.length; i++) {
+        const a = argv[i];
+        if (a === "--dir" || a === "-d") out.dir = argv[++i];
+        else if (a === "--output" || a === "-o") out.output = argv[++i];
+        else if (a === "--recursive" || a === "-r") out.recursive = true;
+        else if (a.startsWith("--dir=")) out.dir = a.split("=", 2)[1];
+        else if (a.startsWith("--output=")) out.output = a.split("=", 2)[1];
+    }
+    return out;
+}
+
+function resolveOutfile(outputArg, rootDir, defaultName) {
+    // Default name -> force uppercase
+    if (!outputArg) return path.join(rootDir, defaultName.toUpperCase());
+
+    // Absolute stays absolute; relative resolves within target dir, and filename uppercased
+    const full = path.isAbsolute(outputArg)
+        ? outputArg
+        : path.join(rootDir, outputArg);
+    const dir = path.dirname(full);
+    const base = path.basename(full).toUpperCase();
+    return path.join(dir, base);
+}
+
+async function listDir(dir) {
+    const files = [];
+    const subdirs = [];
+    const entries = await fs.readdir(dir, { withFileTypes: true });
+    for (const e of entries) {
+        if (e.isDirectory() && SKIP_DIRS.has(e.name)) continue;
+        const full = path.join(dir, e.name);
+        if (e.isFile()) files.push(full);
+        else if (e.isDirectory()) subdirs.push(full);
+    }
+    return { files, subdirs };
+}
+
+async function collectFilesRecursive(dir, outSet) {
+    const { files, subdirs } = await listDir(dir);
+    for (const f of files) outSet.add(f);
+    for (const d of subdirs) await collectFilesRecursive(d, outSet);
+}
+
+function makeAnchorId(relPath) {
+    return (
+        "sec-" +
+        relPath
+            .toLowerCase()
+            .replace(/[^a-z0-9]+/g, "-")
+            .replace(/^-+|-+$/g, "")
+    );
+}
+
+function normalizeForLink(relPath) {
+    return relPath.split(path.sep).map(encodeURIComponent).join("/");
+}
+
+function codeFenceForExt(ext) {
+    switch ((ext || "").toLowerCase()) {
+        case ".ts":
+            return "ts";
+        case ".tsx":
+            return "tsx";
+        case ".js":
+            return "js";
+        case ".jsx":
+            return "jsx";
+        case ".json":
+            return "json";
+        case ".md":
+            return "md";
+        case ".css":
+            return "css";
+        case ".html":
+            return "html";
+        case ".py":
+            return "python";
+        case ".sh":
+            return "bash";
+        case ".yml":
+        case ".yaml":
+            return "yaml";
+        case ".sql":
+            return "sql";
+        default:
+            return "";
+    }
+}

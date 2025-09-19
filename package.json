@@ -1,0 +1,9 @@
+{
+  "name": "lump",
+  "version": "1.0.0",
+  "description": "Collate filenames + contents into a single README-like file",
+  "bin": { "lump": "bin/lump" },
+  "type": "commonjs",
+  "license": "MIT",
+  "engines": { "node": ">=18" }
+}
