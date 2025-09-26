@@ -32,7 +32,7 @@ if (hasFlag(["-v", "--version"])) {
 const args = parseArgs(process.argv.slice(2));
 const ROOT = path.resolve(args.dir || ".");
 const BASENAME = path.basename(path.resolve(ROOT)) || "ROOT";
-const OUTFILE = resolveOutfile(args.output, ROOT, `LUMP_${BASENAME}.md`);
+const OUTFILE = resolveOutfile(args.output, ROOT, `LUMP_${BASENAME}`);
 const RECURSIVE = !!args.recursive;
 
 const SKIP_DIRS = new Set(["node_modules", ".git", "dist", "build"]);
@@ -189,7 +189,7 @@ function parseArgs(argv) {
 
 function resolveOutfile(outputArg, rootDir, defaultName) {
     // Default name -> force uppercase
-    if (!outputArg) return path.join(rootDir, defaultName.toUpperCase());
+    if (!outputArg) return path.join(rootDir, defaultName.toUpperCase(), ".md");
 
     // Absolute stays absolute; relative resolves within target dir, and filename uppercased
     const full = path.isAbsolute(outputArg)
@@ -197,7 +197,7 @@ function resolveOutfile(outputArg, rootDir, defaultName) {
         : path.join(rootDir, outputArg);
     const dir = path.dirname(full);
     const base = path.basename(full).toUpperCase();
-    return path.join(dir, base);
+    return path.join(dir, base, ".md");
 }
 
 async function listDir(dir) {
